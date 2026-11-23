@@ -1,0 +1,21 @@
+# Qt Creator & qmake build artifacts
+build/
+debug/
+release/
+Makefile
+Makefile.*
+.qmake.stash
+.qtc_clangd/
+.qtcreator/
+*.pro.user
+*.pro.user.*
+
+# Generated Qt files (regenerated during build)
+ui_*.h
+moc_*.cpp
+moc_*.h
+qrc_*.cpp
+*.o
+*.obj
+*.exe
+*.out
