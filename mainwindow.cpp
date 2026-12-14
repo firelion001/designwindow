@@ -7,16 +7,16 @@
 #include <QVBoxLayout>
 #include <QFileDialog>
 #include <QMessageBox>
-#include <QAbstractButton>
-#include <QPushButton>
 #include <QWheelEvent>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QCloseEvent>
 #include <QMimeData>
 #include <QUrl>
-#include <QTransform>
 #include <QFileInfo>
+#include <QFile>
+#include <QDir>
+#include <QUuid>
 #include <QPainter>
 #include <QIcon>
 #include <QKeySequence>
@@ -26,7 +26,10 @@ MainWindow::MainWindow(QWidget *parent)
 {
     setupUi(this);
     setAcceptDrops(true);
-    resize(1024, 720);
+    resize(1060, 720);
+
+    // 建立可重用的幾何轉換子視窗（避免重複 new）
+    gWin = new ImageTransform();
 
     setupCanvas();
     createActions();
@@ -34,7 +37,7 @@ MainWindow::MainWindow(QWidget *parent)
     createToolBars();
     connectSignals();
 
-    setImageActionsEnabled(false);
+    setHasImageState(false);
     updateWindowTitle();
 }
 
@@ -50,8 +53,8 @@ QIcon MainWindow::loadActionIcon(const QString &resourcePath, QStyle::StandardPi
 void MainWindow::setupCanvas()
 {
     if (!centralwidget->layout()) {
-        auto *layout = new QVBoxLayout(centralwidget);
-        layout->setContentsMargins(0, 0, 0, 0);
+        auto *rootLayout = new QVBoxLayout(centralwidget);
+        rootLayout->setContentsMargins(6, 6, 6, 6);
     }
 
     m_scene = new QGraphicsScene(this);
@@ -60,11 +63,11 @@ void MainWindow::setupCanvas()
     m_view->setRenderHint(QPainter::SmoothPixmapTransform, true);
     m_view->setDragMode(QGraphicsView::ScrollHandDrag);
     m_view->setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
-    m_view->setBackgroundBrush(QColor(42, 44, 48));
+    m_view->setBackgroundBrush(QColor(40, 42, 46));
     m_view->setContextMenuPolicy(Qt::CustomContextMenu);
     centralwidget->layout()->addWidget(m_view);
 
-    m_statusLabel = new QLabel("空白顯示區：請點選「開啟影像」或拖曳圖片檔案（支援 PNG / JPG / BMP / HEIF）", this);
+    m_statusLabel = new QLabel("尚未開啟影像：請點選「開啟影像」或拖曳圖片檔案（支援 PNG / JPG / BMP / HEIF）", this);
     statusbar->addWidget(m_statusLabel);
 }
 
@@ -77,7 +80,6 @@ void MainWindow::createActions()
         );
     m_openImageAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_O));
     m_openImageAction->setStatusTip("開啟 PNG、JPG、BMP 或 HEIF 影像檔案");
-    m_openImageAction->setToolTip("開啟影像 (Ctrl+O)");
 
     m_closeImageAction = new QAction(
         loadActionIcon(":/images/close.png", QStyle::SP_DialogCloseButton),
@@ -85,8 +87,7 @@ void MainWindow::createActions()
         this
         );
     m_closeImageAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_W));
-    m_closeImageAction->setStatusTip("關閉目前開啟的影像並回到空白顯示區");
-    m_closeImageAction->setToolTip("關閉影像 (Ctrl+W)");
+    m_closeImageAction->setStatusTip("關閉目前影像並回到空白顯示區");
 
     m_saveAction = new QAction(
         loadActionIcon(":/images/save.png", QStyle::SP_DialogSaveButton),
@@ -94,8 +95,7 @@ void MainWindow::createActions()
         this
         );
     m_saveAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_S));
-    m_saveAction->setStatusTip("直接儲存並覆蓋目前開啟的原始檔案");
-    m_saveAction->setToolTip("儲存（覆蓋原檔）(Ctrl+S)");
+    m_saveAction->setStatusTip("安全寫入並覆蓋原檔案");
 
     m_saveAsAction = new QAction(
         loadActionIcon(":/images/asave.png", QStyle::SP_DriveFDIcon),
@@ -103,8 +103,16 @@ void MainWindow::createActions()
         this
         );
     m_saveAsAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S));
-    m_saveAsAction->setStatusTip("指定新檔名或格式另存為新檔案");
-    m_saveAsAction->setToolTip("另存新檔 (Ctrl+Shift+S)");
+    m_saveAsAction->setStatusTip("另存為新的影像檔案");
+
+    // 共用幾何轉換 QAction（選單與工具列共用）
+    m_geometryAction = new QAction(
+        loadActionIcon(":/images/transform.png", QStyle::SP_BrowserReload),
+        "幾何轉換(&G)",
+        this
+        );
+    m_geometryAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_G));
+    m_geometryAction->setStatusTip("開啟影像幾何轉換視窗（鏡射、旋轉與另存）");
 
     m_exitAction = new QAction(
         loadActionIcon(":/images/exit.png", QStyle::SP_TitleBarCloseButton),
@@ -112,61 +120,22 @@ void MainWindow::createActions()
         this
         );
     m_exitAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Q));
-    m_exitAction->setStatusTip("結束影像處理程式");
-    m_exitAction->setToolTip("結束程式 (Ctrl+Q)");
-
-    m_rotateLeftAction = new QAction("向左旋轉 90°(&L)", this);
-    m_rotateLeftAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_L));
-    m_rotateLeftAction->setStatusTip("將目前影像逆時針旋轉 90 度");
-
-    m_rotateRightAction = new QAction("向右旋轉 90°(&R)", this);
-    m_rotateRightAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_R));
-    m_rotateRightAction->setStatusTip("將目前影像順時針旋轉 90 度");
+    m_exitAction->setStatusTip("結束程式");
 
     m_zoomInAction = new QAction("放大(&I)", this);
     m_zoomInAction->setShortcut(QKeySequence::ZoomIn);
-    m_zoomInAction->setStatusTip("放大目前影像檢視比例");
 
     m_zoomOutAction = new QAction("縮小(&U)", this);
     m_zoomOutAction->setShortcut(QKeySequence::ZoomOut);
-    m_zoomOutAction->setStatusTip("縮小目前影像檢視比例");
 
     m_resetViewAction = new QAction("重設檢視(&0)", this);
     m_resetViewAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
-    m_resetViewAction->setStatusTip("重設縮放與平移，使影像符合視窗大小");
 
-    // 編輯區動作：目前明確標示尚未實作，點擊時給予清楚回饋
-    m_undoAction = new QAction(
-        loadActionIcon(":/images/undo.png", QStyle::SP_ArrowBack),
-        "復原（尚未實作）",
-        this
-        );
-    m_undoAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Z));
-    m_undoAction->setStatusTip("復原功能尚未實作");
-
-    m_cutAction = new QAction(
-        loadActionIcon(":/images/cut.png", QStyle::SP_TrashIcon),
-        "剪下（尚未實作）",
-        this
-        );
-    m_cutAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_X));
-    m_cutAction->setStatusTip("剪下功能尚未實作");
-
-    m_copyAction = new QAction(
-        loadActionIcon(":/images/copy.png", QStyle::SP_FileIcon),
-        "複製（尚未實作）",
-        this
-        );
-    m_copyAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_C));
-    m_copyAction->setStatusTip("複製功能尚未實作");
-
-    m_pasteAction = new QAction(
-        loadActionIcon(":/images/paste.png", QStyle::SP_FileDialogContentsView),
-        "貼上（尚未實作）",
-        this
-        );
-    m_pasteAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_V));
-    m_pasteAction->setStatusTip("貼上功能尚未實作");
+    // 編輯區動作：明確標示尚未實作
+    m_undoAction = new QAction(loadActionIcon(":/images/undo.png", QStyle::SP_ArrowBack), "復原（尚未實作）", this);
+    m_cutAction = new QAction(loadActionIcon(":/images/cut.png", QStyle::SP_TrashIcon), "剪下（尚未實作）", this);
+    m_copyAction = new QAction(loadActionIcon(":/images/copy.png", QStyle::SP_FileIcon), "複製（尚未實作）", this);
+    m_pasteAction = new QAction(loadActionIcon(":/images/paste.png", QStyle::SP_FileDialogContentsView), "貼上（尚未實作）", this);
 }
 
 void MainWindow::createMenus()
@@ -182,19 +151,15 @@ void MainWindow::createMenus()
     fileMenu->addSeparator();
     fileMenu->addAction(m_exitAction);
 
-    QMenu *imageMenu = menubar->addMenu("影像(&I)");
-    imageMenu->addAction(m_rotateLeftAction);
-    imageMenu->addAction(m_rotateRightAction);
-    imageMenu->addSeparator();
-    imageMenu->addAction(m_zoomInAction);
-    imageMenu->addAction(m_zoomOutAction);
-    imageMenu->addAction(m_resetViewAction);
-
     QMenu *editMenu = menubar->addMenu("編輯(&E)");
     editMenu->addAction(m_undoAction);
     editMenu->addAction(m_cutAction);
     editMenu->addAction(m_copyAction);
     editMenu->addAction(m_pasteAction);
+
+    // 影像選單加入幾何轉換入口
+    QMenu *imageMenu = menubar->addMenu("影像(&I)");
+    imageMenu->addAction(m_geometryAction);
 }
 
 void MainWindow::createToolBars()
@@ -206,22 +171,18 @@ void MainWindow::createToolBars()
     fileToolBar->addSeparator();
     fileToolBar->addAction(m_saveAction);
     fileToolBar->addAction(m_saveAsAction);
+    fileToolBar->addSeparator();
+    // 工具列共用同一個 geometryAction
+    fileToolBar->addAction(m_geometryAction);
 
     addToolBarBreak(Qt::TopToolBarArea);
 
-    QToolBar *imageEditToolBar = addToolBar("影像與編輯工具列");
-    imageEditToolBar->setMovable(false);
-    imageEditToolBar->addAction(m_rotateLeftAction);
-    imageEditToolBar->addAction(m_rotateRightAction);
-    imageEditToolBar->addSeparator();
-    imageEditToolBar->addAction(m_zoomInAction);
-    imageEditToolBar->addAction(m_zoomOutAction);
-    imageEditToolBar->addAction(m_resetViewAction);
-    imageEditToolBar->addSeparator();
-    imageEditToolBar->addAction(m_undoAction);
-    imageEditToolBar->addAction(m_cutAction);
-    imageEditToolBar->addAction(m_copyAction);
-    imageEditToolBar->addAction(m_pasteAction);
+    QToolBar *editToolBar = addToolBar("編輯工具列");
+    editToolBar->setMovable(false);
+    editToolBar->addAction(m_undoAction);
+    editToolBar->addAction(m_cutAction);
+    editToolBar->addAction(m_copyAction);
+    editToolBar->addAction(m_pasteAction);
 }
 
 void MainWindow::connectSignals()
@@ -230,74 +191,72 @@ void MainWindow::connectSignals()
     connect(m_closeImageAction, &QAction::triggered, this, &MainWindow::onCloseImage);
     connect(m_saveAction, &QAction::triggered, this, &MainWindow::onSave);
     connect(m_saveAsAction, &QAction::triggered, this, &MainWindow::onSaveAs);
+    connect(m_geometryAction, &QAction::triggered, this, &MainWindow::showGeometryTransform);
     connect(m_exitAction, &QAction::triggered, this, &MainWindow::onExit);
+    connect(m_exitAction, &QAction::triggered, gWin, &QWidget::close);
 
-    connect(m_rotateLeftAction, &QAction::triggered, this, &MainWindow::onRotateLeft);
-    connect(m_rotateRightAction, &QAction::triggered, this, &MainWindow::onRotateRight);
     connect(m_zoomInAction, &QAction::triggered, this, &MainWindow::onZoomIn);
     connect(m_zoomOutAction, &QAction::triggered, this, &MainWindow::onZoomOut);
     connect(m_resetViewAction, &QAction::triggered, this, &MainWindow::onResetView);
-
-    connect(m_undoAction, &QAction::triggered, this, [this]() {
-        onUnimplementedEditAction("復原");
-    });
-    connect(m_cutAction, &QAction::triggered, this, [this]() {
-        onUnimplementedEditAction("剪下");
-    });
-    connect(m_copyAction, &QAction::triggered, this, [this]() {
-        onUnimplementedEditAction("複製");
-    });
-    connect(m_pasteAction, &QAction::triggered, this, [this]() {
-        onUnimplementedEditAction("貼上");
-    });
-
     connect(m_view, &QWidget::customContextMenuRequested, this, &MainWindow::onShowContextMenu);
+
+    connect(m_undoAction, &QAction::triggered, this, [this]() { onUnimplementedEditAction("復原"); });
+    connect(m_cutAction, &QAction::triggered, this, [this]() { onUnimplementedEditAction("剪下"); });
+    connect(m_copyAction, &QAction::triggered, this, [this]() { onUnimplementedEditAction("複製"); });
+    connect(m_pasteAction, &QAction::triggered, this, [this]() { onUnimplementedEditAction("貼上"); });
 }
 
-void MainWindow::setImageActionsEnabled(bool hasImage)
+void MainWindow::showGeometryTransform()
+{
+    // 未開圖時安全防呆提示
+    if (m_currentImage.isNull()) {
+        QMessageBox::information(this, "尚未開啟影像", "請先開啟一張影像，再啟動幾何轉換視窗。");
+        statusbar->showMessage("尚未開啟影像：無法開啟幾何轉換視窗", 2500);
+        return;
+    }
+
+    // 透過 setImage 傳入當前圖片，初始化基準與控制項並顯示視窗
+    gWin->setImage(m_currentImage);
+    gWin->show();
+    gWin->raise();
+    gWin->activateWindow();
+}
+
+void MainWindow::setHasImageState(bool hasImage)
 {
     m_closeImageAction->setEnabled(hasImage);
     m_saveAction->setEnabled(hasImage);
     m_saveAsAction->setEnabled(hasImage);
-    m_rotateLeftAction->setEnabled(hasImage);
-    m_rotateRightAction->setEnabled(hasImage);
+    m_geometryAction->setEnabled(hasImage);
     m_zoomInAction->setEnabled(hasImage);
     m_zoomOutAction->setEnabled(hasImage);
     m_resetViewAction->setEnabled(hasImage);
+
+    if (!hasImage) {
+        m_statusLabel->setText("尚未開啟影像：請點選「開啟影像」或拖曳圖片檔案（支援 PNG / JPG / BMP / HEIF）");
+    }
 }
 
-bool MainWindow::maybeSaveBeforeProceed(const QString &contextTitle)
+void MainWindow::updateSceneWithImage(const QImage &img, bool fitView)
 {
-    if (m_currentImage.isNull() || !m_isModified) {
-        return true;
+    if (img.isNull()) {
+        m_scene->clear();
+        m_pixmapItem = nullptr;
+        m_scene->setSceneRect(QRectF());
+        m_view->resetTransform();
+        m_scaleFactor = 1.0;
+        return;
     }
 
-    QMessageBox msgBox(this);
-    msgBox.setWindowTitle(contextTitle);
-    msgBox.setIcon(QMessageBox::Question);
-    msgBox.setText("目前影像已有尚未儲存的變更。");
-    msgBox.setInformativeText("是否要先儲存變更？");
+    m_scene->clear();
+    m_pixmapItem = m_scene->addPixmap(QPixmap::fromImage(img));
+    m_scene->setSceneRect(img.rect());
 
-    QPushButton *saveBtn = msgBox.addButton("儲存", QMessageBox::AcceptRole);
-    QPushButton *discardBtn = msgBox.addButton("不儲存", QMessageBox::DestructiveRole);
-    QPushButton *cancelBtn = msgBox.addButton("取消", QMessageBox::RejectRole);
-    msgBox.setDefaultButton(saveBtn);
-
-    msgBox.exec();
-
-    QAbstractButton *clicked = msgBox.clickedButton();
-
-    if (clicked == cancelBtn) {
-        return false;
+    if (fitView) {
+        onResetView();
+    } else {
+        updateStatusBar();
     }
-    if (clicked == saveBtn) {
-        if (m_currentFilePath.isEmpty()) {
-            onSaveAs();
-            return !m_isModified;
-        }
-        return saveToFile(m_currentFilePath, false);
-    }
-    return clicked == discardBtn;
 }
 
 bool MainWindow::loadFile(const QString &filePath)
@@ -308,7 +267,7 @@ bool MainWindow::loadFile(const QString &filePath)
 
     const QFileInfo info(filePath);
     if (!info.exists() || !info.isFile()) {
-        QMessageBox::warning(this, "開啟失敗", "找不到指定的檔案，請確認路徑是否正確。");
+        QMessageBox::warning(this, "開啟失敗", "找不到指定的檔案。");
         statusbar->showMessage("開啟失敗：檔案不存在", 3000);
         return false;
     }
@@ -316,93 +275,75 @@ bool MainWindow::loadFile(const QString &filePath)
     QImage loaded(filePath);
     if (loaded.isNull()) {
         const QString suffix = info.suffix().toLower();
-        QString reason = "檔案已損毀或不是支援的影像格式。";
+        QString msg = "檔案已損毀或不是支援的影像格式。";
         if (suffix == "heif" || suffix == "heic") {
-            reason = "無法解碼此 HEIF/HEIC 影像（可能是檔案損毀或目前 Qt 環境缺少對應的 HEIF 影像外掛）。";
+            msg = "無法解碼 HEIF/HEIC 檔案（檔案損毀或缺少對應解碼外掛）。";
         }
-
-        QMessageBox::warning(this, "開啟失敗", reason);
+        QMessageBox::warning(this, "開啟失敗", msg);
         statusbar->showMessage("開啟失敗：無效或不支援的影像檔案（已保留原畫面）", 3500);
         return false;
     }
 
-    // 新影像已成功載入，才安全替換目前狀態與畫面
     m_currentImage = loaded;
     m_currentFilePath = info.absoluteFilePath();
-    m_isModified = false;
 
-    setImageActionsEnabled(true);
-    refreshScenePixmap(true);
+    setHasImageState(true);
+    updateSceneWithImage(m_currentImage, true);
     updateWindowTitle();
     statusbar->showMessage("已開啟影像：" + m_currentFilePath, 3000);
     return true;
 }
 
-bool MainWindow::saveToFile(const QString &filePath, bool isSaveAs)
+bool MainWindow::saveToFileSafe(const QString &targetPath, bool isSaveAs)
 {
-    if (m_currentImage.isNull() || filePath.isEmpty()) {
+    if (m_currentImage.isNull() || targetPath.isEmpty()) {
         return false;
     }
 
-    if (!m_currentImage.save(filePath)) {
-        const QString msg = isSaveAs
-                                ? "無法另存新檔，請確認目的資料夾權限或副檔名是否受支援。"
-                                : "無法覆蓋儲存原檔案，請改用「另存新檔...」。";
-        QMessageBox::warning(this, isSaveAs ? "另存新檔失敗" : "儲存失敗", msg);
-        statusbar->showMessage(isSaveAs ? "另存新檔失敗" : "覆蓋儲存失敗", 3000);
+    const QFileInfo targetInfo(targetPath);
+    const QDir dir = targetInfo.absoluteDir();
+    const QString tempFilePath = dir.filePath(
+        QString(".tmp_%1_%2").arg(QUuid::createUuid().toString(QUuid::Id128), targetInfo.fileName())
+        );
+
+    if (!m_currentImage.save(tempFilePath)) {
+        QFile::remove(tempFilePath);
+        QMessageBox::warning(this, isSaveAs ? "另存新檔失敗" : "儲存失敗", "寫入影像檔時發生錯誤，原檔已保留。");
         return false;
     }
 
-    m_currentFilePath = QFileInfo(filePath).absoluteFilePath();
-    m_isModified = false;
+    const QFileInfo tempInfo(tempFilePath);
+    if (!tempInfo.exists() || tempInfo.size() <= 0) {
+        QFile::remove(tempFilePath);
+        QMessageBox::warning(this, isSaveAs ? "另存新檔失敗" : "儲存失敗", "暫存影像檔驗證失敗，原檔已保留。");
+        return false;
+    }
+
+    if (QFile::exists(targetPath) && !QFile::remove(targetPath)) {
+        QFile::remove(tempFilePath);
+        QMessageBox::warning(this, isSaveAs ? "另存新檔失敗" : "儲存失敗", "無法覆蓋目標檔案，原檔已保留。");
+        return false;
+    }
+
+    if (!QFile::rename(tempFilePath, targetPath)) {
+        QFile::remove(tempFilePath);
+        QMessageBox::warning(this, isSaveAs ? "另存新檔失敗" : "儲存失敗", "無法完成檔案替換。");
+        return false;
+    }
+
+    m_currentFilePath = targetInfo.absoluteFilePath();
     updateWindowTitle();
     updateStatusBar();
-
-    if (isSaveAs) {
-        statusbar->showMessage("已另存新檔：" + m_currentFilePath, 3000);
-    } else {
-        statusbar->showMessage("已儲存（覆蓋原檔）：" + m_currentFilePath, 3000);
-    }
+    statusbar->showMessage((isSaveAs ? "已另存新檔：" : "已儲存：") + m_currentFilePath, 3000);
     return true;
-}
-
-void MainWindow::refreshScenePixmap(bool fitAfterUpdate)
-{
-    if (m_currentImage.isNull()) {
-        m_scene->clear();
-        m_pixmapItem = nullptr;
-        m_scene->setSceneRect(QRectF());
-        m_view->resetTransform();
-        m_scaleFactor = 1.0;
-        return;
-    }
-
-    m_scene->clear();
-    m_pixmapItem = m_scene->addPixmap(QPixmap::fromImage(m_currentImage));
-    m_scene->setSceneRect(m_currentImage.rect());
-
-    if (fitAfterUpdate) {
-        onResetView();
-    } else {
-        updateStatusBar();
-    }
 }
 
 void MainWindow::onOpenImage()
 {
-    if (!maybeSaveBeforeProceed("開啟新影像")) {
-        statusbar->showMessage("已取消開啟新影像", 2000);
-        return;
-    }
-
-    const QString initialDir = m_currentFilePath.isEmpty()
-                                   ? QString()
-                                   : QFileInfo(m_currentFilePath).absolutePath();
-
     const QString filePath = QFileDialog::getOpenFileName(
         this,
         "開啟影像",
-        initialDir,
+        m_currentFilePath.isEmpty() ? QString() : QFileInfo(m_currentFilePath).absolutePath(),
         "支援的影像檔案 (*.png *.jpg *.jpeg *.bmp *.heif *.heic);;"
         "PNG 影像 (*.png);;"
         "JPEG 影像 (*.jpg *.jpeg);;"
@@ -425,20 +366,16 @@ void MainWindow::onCloseImage()
         return;
     }
 
-    if (!maybeSaveBeforeProceed("關閉影像")) {
-        statusbar->showMessage("已取消關閉影像", 2000);
-        return;
+    if (gWin && gWin->isVisible()) {
+        gWin->close();
     }
 
     m_currentImage = QImage();
     m_currentFilePath.clear();
-    m_isModified = false;
-    m_scaleFactor = 1.0;
 
-    refreshScenePixmap(false);
-    setImageActionsEnabled(false);
+    updateSceneWithImage(QImage(), false);
+    setHasImageState(false);
     updateWindowTitle();
-    m_statusLabel->setText("空白顯示區：已關閉影像，請點選「開啟影像」或拖曳圖片檔案");
     statusbar->showMessage("已關閉影像", 2500);
 }
 
@@ -447,14 +384,11 @@ void MainWindow::onSave()
     if (m_currentImage.isNull()) {
         return;
     }
-
-    // 「儲存」以覆蓋原檔為主；若尚無原檔路徑則引導至另存新檔
     if (m_currentFilePath.isEmpty()) {
         onSaveAs();
         return;
     }
-
-    saveToFile(m_currentFilePath, false);
+    saveToFileSafe(m_currentFilePath, false);
 }
 
 void MainWindow::onSaveAs()
@@ -463,14 +397,11 @@ void MainWindow::onSaveAs()
         return;
     }
 
-    const QString suggestedPath = m_currentFilePath.isEmpty()
-                                      ? QString("untitled.png")
-                                      : m_currentFilePath;
-
+    const QString suggested = m_currentFilePath.isEmpty() ? QString("output.png") : m_currentFilePath;
     const QString savePath = QFileDialog::getSaveFileName(
         this,
         "另存新檔",
-        suggestedPath,
+        suggested,
         "PNG 影像 (*.png);;JPEG 影像 (*.jpg *.jpeg);;BMP 影像 (*.bmp)"
         );
 
@@ -479,42 +410,12 @@ void MainWindow::onSaveAs()
         return;
     }
 
-    saveToFile(savePath, true);
+    saveToFileSafe(savePath, true);
 }
 
 void MainWindow::onExit()
 {
     close();
-}
-
-void MainWindow::onRotateLeft()
-{
-    if (m_currentImage.isNull()) {
-        return;
-    }
-
-    QTransform transform;
-    transform.rotate(-90.0);
-    m_currentImage = m_currentImage.transformed(transform, Qt::SmoothTransformation);
-    m_isModified = true;
-    updateWindowTitle();
-    refreshScenePixmap(true);
-    statusbar->showMessage("已向左旋轉 90°", 2000);
-}
-
-void MainWindow::onRotateRight()
-{
-    if (m_currentImage.isNull()) {
-        return;
-    }
-
-    QTransform transform;
-    transform.rotate(90.0);
-    m_currentImage = m_currentImage.transformed(transform, Qt::SmoothTransformation);
-    m_isModified = true;
-    updateWindowTitle();
-    refreshScenePixmap(true);
-    statusbar->showMessage("已向右旋轉 90°", 2000);
 }
 
 void MainWindow::onZoomIn()
@@ -532,7 +433,6 @@ void MainWindow::onResetView()
     if (!m_pixmapItem) {
         return;
     }
-
     m_view->resetTransform();
     m_view->fitInView(m_pixmapItem, Qt::KeepAspectRatio);
     m_scaleFactor = m_view->transform().m11();
@@ -544,37 +444,32 @@ void MainWindow::applyScale(double factor)
     if (!m_pixmapItem) {
         return;
     }
-
-    const double nextScale = m_scaleFactor * factor;
-    if (nextScale < 0.05 || nextScale > 25.0) {
+    const double next = m_scaleFactor * factor;
+    if (next < 0.05 || next > 25.0) {
         return;
     }
-
     m_view->scale(factor, factor);
-    m_scaleFactor = nextScale;
+    m_scaleFactor = next;
     updateStatusBar();
 }
 
 void MainWindow::onShowContextMenu(const QPoint &pos)
 {
-    QMenu contextMenu(this);
-
+    QMenu menu(this);
     if (m_currentImage.isNull()) {
-        contextMenu.addAction(m_openImageAction);
+        menu.addAction(m_openImageAction);
     } else {
-        contextMenu.addAction(m_zoomInAction);
-        contextMenu.addAction(m_zoomOutAction);
-        contextMenu.addAction(m_resetViewAction);
-        contextMenu.addSeparator();
-        contextMenu.addAction(m_rotateLeftAction);
-        contextMenu.addAction(m_rotateRightAction);
-        contextMenu.addSeparator();
-        contextMenu.addAction(m_saveAction);
-        contextMenu.addAction(m_saveAsAction);
-        contextMenu.addAction(m_closeImageAction);
+        menu.addAction(m_geometryAction);
+        menu.addSeparator();
+        menu.addAction(m_zoomInAction);
+        menu.addAction(m_zoomOutAction);
+        menu.addAction(m_resetViewAction);
+        menu.addSeparator();
+        menu.addAction(m_saveAction);
+        menu.addAction(m_saveAsAction);
+        menu.addAction(m_closeImageAction);
     }
-
-    contextMenu.exec(m_view->viewport()->mapToGlobal(pos));
+    menu.exec(m_view->viewport()->mapToGlobal(pos));
 }
 
 void MainWindow::onUnimplementedEditAction(const QString &actionName)
@@ -636,18 +531,12 @@ void MainWindow::dropEvent(QDropEvent *event)
     }
 
     event->acceptProposedAction();
-
-    if (!maybeSaveBeforeProceed("拖曳開啟影像")) {
-        statusbar->showMessage("已取消拖曳開啟影像", 2000);
-        return;
-    }
-
     loadFile(droppedPath);
 }
 
 void MainWindow::wheelEvent(QWheelEvent *event)
 {
-    if (m_pixmapItem && m_view && m_view->underMouse()) {
+    if (m_pixmapItem && m_view && m_view->isVisible() && m_view->underMouse()) {
         if (event->angleDelta().y() > 0) {
             onZoomIn();
             event->accept();
@@ -664,9 +553,10 @@ void MainWindow::wheelEvent(QWheelEvent *event)
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
-    if (!maybeSaveBeforeProceed("結束程式")) {
-        event->ignore();
-        return;
+    if (gWin) {
+        gWin->close();
+        delete gWin;
+        gWin = nullptr;
     }
     event->accept();
 }
@@ -678,11 +568,10 @@ void MainWindow::updateWindowTitle()
         return;
     }
 
-    const QString name = m_currentFilePath.isEmpty()
-                             ? QString("未命名影像")
-                             : QFileInfo(m_currentFilePath).fileName();
-    const QString dirtyMark = m_isModified ? "*" : QString();
-    setWindowTitle(QString("Qt 影像處理主視窗 - %1%2").arg(name, dirtyMark));
+    const QString fileName = m_currentFilePath.isEmpty()
+                                 ? QString("未命名影像")
+                                 : QFileInfo(m_currentFilePath).fileName();
+    setWindowTitle(QString("Qt 影像處理主視窗 - %1").arg(fileName));
 }
 
 void MainWindow::updateStatusBar()
@@ -691,18 +580,15 @@ void MainWindow::updateStatusBar()
         return;
     }
 
-    const QString name = m_currentFilePath.isEmpty()
-                             ? QString("未命名影像")
-                             : QFileInfo(m_currentFilePath).fileName();
-    const int percent = qRound(m_scaleFactor * 100.0);
-    const QString stateText = m_isModified ? "已修改（未存檔）" : "已同步";
+    const QString fileName = m_currentFilePath.isEmpty()
+                                 ? QString("未命名影像")
+                                 : QFileInfo(m_currentFilePath).fileName();
 
     m_statusLabel->setText(
-        QString("檔案：%1  |  %2 x %3  |  縮放：%4%  |  狀態：%5")
-            .arg(name)
+        QString("檔案：%1 | %2 x %3 | 縮放:%4%")
+            .arg(fileName)
             .arg(m_currentImage.width())
             .arg(m_currentImage.height())
-            .arg(percent)
-            .arg(stateText)
+            .arg(qRound(m_scaleFactor * 100.0))
         );
 }
